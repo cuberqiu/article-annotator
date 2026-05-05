@@ -1714,9 +1714,11 @@ URL_ATTRS = {'href', 'src', 'poster', 'data-src', 'data-lazy-src'}
 SAFE_SCHEMES = {'', 'http', 'https', 'mailto', 'tel', 'file'}
 
 CONTENT_SELECTORS = [
-    'article', 'main', '[role="main"]',
+    '.counter-container', '[class*="counter-container"]',
     '.post-content', '.entry-content', '.article-body', '.article-content',
     '.post-body', '.content-body', '.story-body', '.blog-content',
+    '.prose', '[class*="prose"]',
+    'main', '[role="main"]', 'article',
     '#article-content', '#main-content', '#post-content',
 ]
 
@@ -1816,6 +1818,12 @@ def sanitize_attributes(content_el):
                 else:
                     del el.attrs[attr]
 
+def class_text(el):
+    value = el.get('class', '') if getattr(el, 'attrs', None) else ''
+    if isinstance(value, list):
+        return ' '.join(value)
+    return str(value or '')
+
 def absolutize_links(content_el, base_url):
     if not base_url:
         return
@@ -1827,19 +1835,60 @@ def absolutize_links(content_el, base_url):
             el[attr] = urljoin(base_url, value)
 
 def find_main_content(soup):
+    candidates = []
     for sel in CONTENT_SELECTORS:
-        el = soup.select_one(sel)
-        if el and len(el.get_text(strip=True)) > 200:
-            return el
-    # Fallback: largest div by text length
-    best, best_len = None, 0
-    for div in soup.find_all(['div', 'section']):
-        t = len(div.get_text(strip=True))
-        if t > best_len:
-            best, best_len = div, t
-    return best or soup.body or soup
+        for el in soup.select(sel):
+            if el and len(el.get_text(' ', strip=True)) > 200:
+                candidates.append(el)
+
+    if not candidates:
+        candidates = [
+            el for el in soup.find_all(['div', 'section'])
+            if len(el.get_text(' ', strip=True)) > 200
+        ]
+
+    def score(el):
+        text = el.get_text(' ', strip=True)
+        text_len = len(text)
+        if text_len < 200:
+            return -1
+
+        classes = class_text(el)
+        marker = ' '.join([el.name or '', classes, str(el.get('id', ''))])
+        links = el.find_all('a')
+        link_text_len = sum(len(a.get_text(' ', strip=True)) for a in links)
+        link_density = link_text_len / max(text_len, 1)
+        paragraph_count = len(el.find_all('p'))
+        heading_count = len(el.find_all(re.compile('^h[1-6]$')))
+        score_value = text_len + paragraph_count * 90 + heading_count * 45
+
+        if el.name == 'main':
+            score_value += 600
+        if el.name == 'article':
+            score_value += 300
+        if re.search(r'(article|post|entry|story|content|prose|counter-container)', marker, re.I):
+            score_value += 1200
+        if re.search(r'counter-container', marker, re.I):
+            score_value += 8000
+        if re.search(r'(^|\s)prose(\s|$)', marker, re.I):
+            score_value += 2000
+        if re.search(r'(related|recommend|popular|card|teaser|promo|nav|footer|sidebar)', marker, re.I):
+            score_value -= 1800
+        if link_density > 0.45:
+            score_value -= int(text_len * 0.7)
+        return score_value
+
+    if candidates:
+        return max(candidates, key=score)
+    return soup.body or soup
 
 def clean_content(content_el):
+    # Remove framework-specific duplicate content that is intentionally hidden
+    # in the human-readable view, such as Parallel's machine-mode markdown spans.
+    for el in list(content_el.find_all(True)):
+        if 'not-machine:hidden' in class_text(el):
+            el.decompose()
+
     # Remove junk elements
     for tag in JUNK_TAGS:
         if '[' in tag:
